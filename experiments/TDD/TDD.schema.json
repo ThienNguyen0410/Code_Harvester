@@ -1,0 +1,34 @@
+
+{
+  "requirement_id": "REQ-001",
+  "original_requirement": "The user's age must be between 18 and 60.",
+
+  "constraints": [
+    {
+      "constraint_id": "C-001",
+      "field": "age",
+      "description": "User age must be between 18 and 60.",
+
+      "data_type": "integer",
+
+      "domain": {
+        "type": "range",
+        "lower_bound": {
+          "value": 18,
+          "inclusive": true
+        },
+        "upper_bound": {
+          "value": 60,
+          "inclusive": true
+        }
+      },
+
+      "testing": {
+        "applicable_techniques": [
+          "EVP",
+          "BVA"
+        ]
+      }
+    }
+  ]
+}
