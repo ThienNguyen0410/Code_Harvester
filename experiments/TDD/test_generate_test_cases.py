@@ -1,110 +1,574 @@
-import unittest
 
-from generate_test_cases import (
-    FieldConstraint,
-    Requirement,
-    SAMPLE_REQUIREMENT,
-    generate_test_cases,
+import os
+import json
+from crewai import LLM
+
+from dotenv import load_dotenv
+
+# =========================================================
+# 1. LLM CONFIGURATION
+# =========================================================
+load_dotenv()
+
+openai_api_key = os.getenv("OPENAI_API_KEY")
+openai_model = os.getenv("GPT_MODEL")
+openai_baseurl = os.getenv("OPENAI_API_BASE")
+
+llm = LLM(
+    model=openai_model,
+    api_key=openai_api_key,
+    base_url=openai_baseurl
 )
 
 
-class TestFunctionalTestCaseGeneration(unittest.TestCase):
-    def test_sample_requirement_generates_valid_traceable_cases(self):
-        result = generate_test_cases(SAMPLE_REQUIREMENT)
+# =========================================================
+# 2. CONSTRAINT SCHEMA (EXPECTED OUTPUT FROM AGENT)
+# =========================================================
 
-        self.assertTrue(result["validation"]["passed"])
-        self.assertEqual(len(result["test_cases"]), 8)
-        self.assertTrue(
-            all(
-                case["requirement_id"] == SAMPLE_REQUIREMENT.requirement_id
-                for case in result["test_cases"]
+CONSTRAINTS_SCHEMA = """
+{
+  "original_requirement": "...",
+  "constraints": [
+    {
+      "constraint_id": "C-001",
+      "field": "age",
+      "description": "Age must be at least 18",
+      "data_type": "integer",
+      "domain": {
+        "type": "range",
+        "lower_bound": {
+          "value": 18,
+          "inclusive": true
+        },
+        "upper_bound": null
+      },
+      "testing": {
+        "applicable_techniques": ["EVP", "BVA"]
+      }
+    }
+  ]
+}
+"""
+
+
+# =========================================================
+# 3. TEST CASE GENERATION
+# =========================================================
+
+class TestCaseGeneration:
+
+    def __init__(self, requirement: str, testing_type: str = "AUTO"):
+
+        self.requirement = requirement
+        self.testing_type = testing_type.upper()
+
+        self.constraints = []
+        self.test_cases = []
+
+        self.test_case_counter = 1
+
+
+    # =====================================================
+    # 3.1 EXTRACT CONSTRAINTS USING LLM
+    # =====================================================
+
+    def get_constraints_from_requirement(self):
+
+        prompt = f"""
+You are a software testing requirement analysis agent.
+
+Your task is to extract all explicit constraints from the
+following natural language requirement.
+
+REQUIREMENT:
+{self.requirement}
+
+OUTPUT FORMAT:
+Return ONLY a valid JSON object following this structure:
+
+{CONSTRAINTS_SCHEMA}
+
+STRICT RULES:
+
+1. ATOMIC CONSTRAINTS:
+   - Each constraint must represent exactly ONE condition
+     applied to ONE field.
+   - If one field has multiple independent conditions,
+     split them into separate constraints.
+   - If multiple fields are involved, create separate
+     constraints for each field.
+
+2. NO HALLUCINATION:
+   - Only extract conditions explicitly stated or
+     unambiguously implied by the requirement.
+   - NEVER invent additional constraints.
+   - Do not assume default minimums, maximums,
+     formats, or allowed values.
+   - If a boundary is not specified, use null.
+   - Do not invent validation rules.
+
+3. DOMAIN:
+   - Use "range" for numeric ranges.
+   - Use "allowed_values" for explicitly listed values.
+   - Use "length_range" for string length constraints.
+   - Use "pattern" only when a format/pattern is
+     explicitly specified.
+   - Do not invent a domain type.
+
+4. BOUNDARIES:
+   - Extract the exact boundary values.
+   - inclusive = true for >= or <=.
+   - inclusive = false for > or <.
+   - Use null for an unspecified boundary.
+
+5. TESTING TECHNIQUES:
+   - applicable_techniques can only be:
+     [],
+     ["EVP"],
+     ["BVA"],
+     ["EVP", "BVA"].
+   - Select EVP when the condition can be divided
+     into equivalence partitions.
+   - Select BVA when the condition has meaningful
+     boundaries.
+   - Select both when both techniques are applicable.
+   - Do not select techniques if the constraint
+     cannot be tested using EVP or BVA.
+
+6. DATA TYPE:
+   - Use integer, float, string, date, or boolean.
+   - Do not guess when the data type is unclear.
+
+7. Return JSON only. No Markdown or explanation.
+"""
+
+        response = llm.call(prompt)
+
+        # Parse JSON returned by LLM
+        if isinstance(response, str):
+            content = response
+        else:
+            content = str(response)
+
+        # Handle possible Markdown code fences
+        content = content.strip()
+
+        if content.startswith("```"):
+            content = content.split("\n", 1)[1]
+            content = content.rsplit("```", 1)[0]
+
+        result = json.loads(content)
+
+        self.constraints = result.get("constraints", [])
+
+        return result
+
+
+    # =====================================================
+    # 3.2 HELPER FUNCTIONS
+    # =====================================================
+
+    def is_valid(self, value, domain, domain_type):
+
+        if domain_type == "range":
+
+            lower = domain.get("lower_bound")
+            upper = domain.get("upper_bound")
+
+            if lower is not None:
+                if lower["inclusive"]:
+                    if value < lower["value"]:
+                        return False
+                else:
+                    if value <= lower["value"]:
+                        return False
+
+            if upper is not None:
+                if upper["inclusive"]:
+                    if value > upper["value"]:
+                        return False
+                else:
+                    if value >= upper["value"]:
+                        return False
+
+            return True
+
+        elif domain_type == "length_range":
+
+            length = len(value)
+
+            lower = domain.get("lower_bound")
+            upper = domain.get("upper_bound")
+
+            if lower is not None:
+                if lower["inclusive"]:
+                    if length < lower["value"]:
+                        return False
+                else:
+                    if length <= lower["value"]:
+                        return False
+
+            if upper is not None:
+                if upper["inclusive"]:
+                    if length > upper["value"]:
+                        return False
+                else:
+                    if length >= upper["value"]:
+                        return False
+
+            return True
+
+        elif domain_type == "allowed_values":
+
+            return value in domain["values"]
+
+        return None
+
+
+    def create_test_case(
+        self,
+        constraint,
+        value,
+        technique,
+        expected
+    ):
+
+        test_case = {
+            "test_case_id": f"TC-{self.test_case_counter:03d}",
+
+            "constraint_id": constraint["constraint_id"],
+
+            "technique": technique,
+
+            "test_target": {
+                "field": constraint["field"],
+                "description": constraint.get("description", "")
+            },
+
+            "input": {
+                "value": value,
+                "data_type": constraint["data_type"]
+            },
+
+            "expected_output": {
+                "status": "Valid" if expected else "Invalid"
+            }
+        }
+
+        self.test_cases.append(test_case)
+
+        self.test_case_counter += 1
+
+
+    # =====================================================
+    # 3.3 BOUNDARY VALUE ANALYSIS
+    # =====================================================
+
+    def generate_bva(self, constraint):
+
+        domain = constraint["domain"]
+        domain_type = domain["type"]
+
+        if domain_type not in ["range", "length_range"]:
+            return
+
+        lower = domain.get("lower_bound")
+        upper = domain.get("upper_bound")
+
+        step = domain.get("step", 1)
+
+        candidates = []
+
+        if lower is not None:
+
+            boundary = lower["value"]
+
+            if lower["inclusive"]:
+                candidates.extend([
+                    boundary - step,
+                    boundary,
+                    boundary + step
+                ])
+
+            else:
+                candidates.extend([
+                    boundary - step,
+                    boundary,
+                    boundary + step
+                ])
+
+        if upper is not None:
+
+            boundary = upper["value"]
+
+            candidates.extend([
+                boundary - step,
+                boundary,
+                boundary + step
+            ])
+
+        # Remove duplicate values
+        candidates = list(dict.fromkeys(candidates))
+
+        for value in candidates:
+
+            if domain_type == "length_range":
+
+                # Generate a string with the required length
+                if value < 0:
+                    continue
+
+                test_input = "a" * value
+
+            else:
+                test_input = value
+
+            expected = self.is_valid(
+                test_input,
+                domain,
+                domain_type
+            )
+
+            if expected is None:
+                continue
+
+            self.create_test_case(
+                constraint,
+                test_input,
+                "BVA",
+                expected
+            )
+
+
+    # =====================================================
+    # 3.4 EQUIVALENCE PARTITIONING
+    # =====================================================
+
+    def generate_evp(self, constraint):
+
+        domain = constraint["domain"]
+        domain_type = domain["type"]
+
+        candidates = []
+
+        if domain_type == "range":
+
+            lower = domain.get("lower_bound")
+            upper = domain.get("upper_bound")
+
+            step = domain.get("step", 1)
+
+            # Invalid partition: below lower boundary
+            if lower is not None:
+                candidates.append(
+                    lower["value"] - step
+                )
+
+            # Valid partition: inside the range
+            if lower is not None and upper is not None:
+
+                low = lower["value"]
+                high = upper["value"]
+
+                if not lower["inclusive"]:
+                    low += step
+
+                if not upper["inclusive"]:
+                    high -= step
+
+                if low <= high:
+                    candidates.append((low + high) / 2)
+
+            elif lower is not None:
+                candidates.append(
+                    lower["value"] + step
+                )
+
+            elif upper is not None:
+                candidates.append(
+                    upper["value"] - step
+                )
+
+            # Invalid partition: above upper boundary
+            if upper is not None:
+                candidates.append(
+                    upper["value"] + step
+                )
+
+        elif domain_type == "length_range":
+
+            lower = domain.get("lower_bound")
+            upper = domain.get("upper_bound")
+
+            step = domain.get("step", 1)
+
+            if lower is not None:
+                candidates.append(
+                    lower["value"] - step
+                )
+
+            if lower is not None and upper is not None:
+
+                low = lower["value"]
+                high = upper["value"]
+
+                if not lower["inclusive"]:
+                    low += step
+
+                if not upper["inclusive"]:
+                    high -= step
+
+                if low <= high:
+                    candidates.append((low + high) // 2)
+
+            elif lower is not None:
+                candidates.append(lower["value"] + step)
+
+            elif upper is not None:
+                candidates.append(upper["value"] - step)
+
+            if upper is not None:
+                candidates.append(upper["value"] + step)
+
+            candidates = [
+                "a" * value
+                for value in candidates
+                if value >= 0
+            ]
+
+        elif domain_type == "allowed_values":
+
+            candidates.extend(domain["values"])
+
+        else:
+            return
+
+        # Remove duplicate values
+        candidates = list(dict.fromkeys(candidates))
+
+        for value in candidates:
+
+            expected = self.is_valid(
+                value,
+                domain,
+                domain_type
+            )
+
+            if expected is None:
+                continue
+
+            self.create_test_case(
+                constraint,
+                value,
+                "EVP",
+                expected
+            )
+
+
+    # =====================================================
+    # 3.5 GENERATE TEST CASES
+    # =====================================================
+
+    def generate_test_case(self):
+
+        self.test_cases = []
+        self.test_case_counter = 1
+
+        for constraint in self.constraints:
+
+            techniques = constraint.get(
+                "testing", {}
+            ).get("applicable_techniques", [])
+
+            # Use selected technique if explicitly provided
+            if self.testing_type == "EVP":
+                techniques = [
+                    t for t in techniques if t == "EVP"
+                ]
+
+            elif self.testing_type == "BVA":
+                techniques = [
+                    t for t in techniques if t == "BVA"
+                ]
+
+            elif self.testing_type != "AUTO":
+                raise ValueError(
+                    "testing_type must be AUTO, EVP or BVA"
+                )
+
+            # Generate based on applicable techniques
+            for technique in techniques:
+
+                if technique == "EVP":
+                    self.generate_evp(constraint)
+
+                elif technique == "BVA":
+                    self.generate_bva(constraint)
+
+        return self.test_cases
+
+
+    # =====================================================
+    # 3.6 PRINT JSON RESULT
+    # =====================================================
+
+    def print_test_cases(self):
+
+        result = {
+            "test_cases": self.test_cases
+        }
+
+        print(
+            json.dumps(
+                result,
+                indent=4,
+                ensure_ascii=False
             )
         )
 
-    def test_sample_covers_specified_boundaries_and_conditions(self):
-        result = generate_test_cases(SAMPLE_REQUIREMENT)
-        cases = result["test_cases"]
-        username_lengths = {
-            len(case["action"]["arguments"]["username"])
-            for case in cases
-            if case["behavior_id"] == "B-001"
-        }
-        password_lengths = {
-            len(case["action"]["arguments"]["password"])
-            for case in cases
-            if case["behavior_id"] == "B-002"
-        }
 
-        self.assertEqual(username_lengths, {2, 3, 20, 21})
-        self.assertEqual(password_lengths, {7, 8})
-        self.assertTrue(any("already exists" in case["scenario"] for case in cases))
+    # =====================================================
+    # 3.7 RUN PIPELINE
+    # =====================================================
 
-    def test_one_sided_constraint_does_not_invent_an_upper_boundary(self):
-        requirement = Requirement(
-            requirement_id="REQ-002",
-            source=(
-                "Password must contain at least 8 characters. Reject a password "
-                "below that minimum; otherwise accept and save it."
-            ),
-            functionality="Password validation",
-            action="set_password",
-            fields=(FieldConstraint("password", min_length=8),),
-            unique_field=None,
-            reject_outcome="Reject password",
-            create_outcome="Accept password",
-            created_state="Password is saved",
+    def run(self):
+
+        print("Extracting constraints...")
+
+        constraint_result = (
+            self.get_constraints_from_requirement()
         )
 
-        result = generate_test_cases(requirement)
-        lengths = {
-            len(case["action"]["arguments"]["password"])
-            for case in result["test_cases"]
-            if case["behavior_id"] == "B-001"
-        }
-
-        self.assertEqual(lengths, {7, 8})
-        self.assertFalse(
-            any("already exists" in case["scenario"] for case in result["test_cases"])
-        )
-        self.assertTrue(result["validation"]["passed"])
-
-    def test_missing_expected_outcomes_are_flagged_for_clarification(self):
-        requirement = Requirement(
-            requirement_id="REQ-004",
-            source="Username must contain at least 3 characters.",
-            functionality="Username validation",
-            action="set_username",
-            fields=(FieldConstraint("username", min_length=3),),
-        )
-
-        result = generate_test_cases(requirement)
-
-        self.assertTrue(result["clarifications"])
-        self.assertFalse(result["validation"]["passed"])
-        self.assertTrue(
-            all(
-                not case["expected_behaviors"]
-                and case["status"] == "needs_clarification"
-                for case in result["test_cases"]
+        print("\nExtracted Constraints:")
+        print(
+            json.dumps(
+                constraint_result,
+                indent=4,
+                ensure_ascii=False
             )
         )
 
-    def test_inferred_requirement_does_not_generate_unsupported_results(self):
-        requirement = Requirement(
-            requirement_id="REQ-003",
-            source="The username must be valid.",
-            functionality="User Registration",
-            action="register",
-            fields=(FieldConstraint("username", min_length=3),),
-            provenance="inferred",
-        )
+        print("\nGenerating functional test cases...")
 
-        result = generate_test_cases(requirement)
+        self.generate_test_case()
 
-        self.assertEqual(result["test_cases"], [])
-        self.assertTrue(result["clarifications"])
-        self.assertFalse(result["validation"]["passed"])
+        print("\nFunctional Test Cases:")
+        self.print_test_cases()
 
+
+# =========================================================
+# 4. EXECUTION
+# =========================================================
 
 if __name__ == "__main__":
-    unittest.main()
+
+    requirement = (
+        "The user's age must be between 18 and 60."
+    )
+
+    generator = TestCaseGeneration(
+        requirement=requirement,
+        testing_type="AUTO"
+    )
+
+    generator.run()

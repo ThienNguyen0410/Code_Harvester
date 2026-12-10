@@ -1,0 +1,77 @@
+
+import os
+from crewai import LLM
+openai_api_key = os.getenv("OPENAI_API_KEY") 
+openai_model = os.getenv("GPT_MODEL")
+openai_baseurl = os.getenv("OPENAI_API_BASE")
+llm = LLM(
+    model=openai_model,
+    api_key= openai_api_key,
+    base_url=openai_baseurl
+)
+
+CONSTRAINTS_SCHEMA = """
+
+{
+  "requirement_id": "REQ-001",
+  "original_requirement": "The user's age must be between 18 and 60.",
+
+  "constraints": [
+    {
+      "constraint_id": "C-001",
+      "field": "age",
+      "description": "User age must be between 18 and 60.",
+
+      "data_type": "integer",
+
+      "domain": {
+        "type": "range",
+        "lower_bound": {
+          "value": 18,
+          "inclusive": true
+        },
+        "upper_bound": {
+          "value": 60,
+          "inclusive": true
+        }
+      },
+
+      "testing": {
+        "applicable_techniques": [
+          "EVP",
+          "BVA"
+        ]
+      }
+    }
+  ]
+}
+
+
+"""
+class TestCaseGeneration:
+    def __init__(self, requirement: str, testing_type: str):
+        self.requirement = requirement
+        self.testing_type = testing_type
+
+    def get_constraints_from_requirement(self):
+        pass
+    def generate_bva():
+        pass
+    def generate_evp():
+        pass
+
+    def generate_test_case(self):
+        if self.testing_type == "EVP":
+            self.generate_evp()
+
+        elif self.testing_type == "BVA":
+            self.generate_bva()
+
+Bạn hãy giúp mình hoàn thành đoạn code này:
+- get_constraints_from_requirement: Sẽ yêu cầu agent (llm mình đã defined) để yêu cầu agent tách các constraints có trong requirement. Cần chú ý các requirement tách ra phải atomic tức là mỗi constraints chỉ mang 1 điều kiện của 1 field.
+- Không tự ý thêm các constraints không có trong requirements
+- applicable techinques trong schema có thể là: rỗng/BVA/EVP/BVA, EVP
+- Hàm generate_bva(): Sinh test case dựa trên bva
+- Hàm generate_evp(): Sinh test case dựa trên evp
+- Hàm generate dựa vào applicable techinques để gọi hàm tương ứng
+- In kết quả functional test case được sinh ra dạng schema json
